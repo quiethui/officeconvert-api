@@ -1,5 +1,6 @@
 from flask import Blueprint
-from app.api.cover import pdf,ppt
+
+from app.api.cover import pdf, ppt
 
 
 def create_blueprint_cover():

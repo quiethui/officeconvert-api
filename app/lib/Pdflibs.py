@@ -1,136 +1,263 @@
-from app.lib.Common import checkParam,response,md5_8bit
-import fitz
-from PIL import Image
 import os
-from flask import Flask,current_app
+import re
+from pathlib import Path
 
-waterpath = './static/water.png'
+import fitz
+from flask import current_app
+from PIL import Image
 
-#pdf转图片
-def pdfToImg(params):
+from app.lib.Common import (
+    ValidationError,
+    check_param,
+    ensure_dir,
+    ensure_parent_dir,
+    get_base_dir,
+    join_response_path,
+    make_full_path,
+    md5_8bit,
+    response,
+    with_default_output_dir,
+)
+
+DEFAULT_WATERMARK_RELATIVE_PATH = "static/water.png"
+WATERMARK_OPACITY = 0.25
+WATERMARK_MAX_RATIO = 0.3
+WHITE_BACKGROUND_THRESHOLD = 245
+PROJECT_ROOT = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), os.pardir, os.pardir)
+)
+DEFAULT_WATERMARK_PATH = os.path.join(PROJECT_ROOT, "static", "water.png")
+
+
+def pdf_to_images(params):
     if not params:
-        return response('参数为空，请检查')
+        return response("参数为空，请检查")
 
-    checkResult =  checkParam(params, {
-        "path": "文件为空",
-        "out_path": "输出目录为空",
-    })
+    try:
+        params = with_default_output_dir(params)
+        checkResult = check_param(
+            params,
+            {
+                "path": "文件为空",
+                "out_path": "输出目录为空",
+            },
+        )
+        if checkResult:
+            return response(checkResult)
+
+        result = {}
+        base_dir = get_base_dir(params)
+        images = render_pdf_to_images(params["path"], params["out_path"], base_dir)
+    except ValidationError as exc:
+        current_app.logger.warning("pdf转图片参数错误: %s", exc)
+        return response(str(exc))
+    except FileNotFoundError as exc:
+        current_app.logger.warning("pdf转图片文件不存在: %s", exc)
+        return response("文件不存在")
+    except Exception as exc:
+        current_app.logger.exception("pdf转图片失败: %s", exc)
+        return response("转换失败")
+
+    if images:
+        result["images"] = images
+
+    try:
+        if "water_status" in params:
+            output_dir = make_full_path(base_dir, params["out_path"])
+            filenames = os.listdir(output_dir)
+            watermark_path = resolve_watermark_path(base_dir)
+            for filename in filenames:
+                filepath = os.path.join(output_dir, filename)
+                if os.path.isfile(filepath):
+                    filetype = os.path.splitext(filepath)[1]
+                    if filetype.lower() in (".jpg", ".jpeg", ".png"):
+                        add_watermark_to_image(filepath, watermark_path, filepath)
+            current_app.logger.info("批量添加水印完成")
+
+        if "img_to_pdf" in params:
+            outPdf = image_dir_to_pdf(
+                params["out_path"], params["img_to_pdf"], base_dir
+            )
+            if outPdf:
+                result["outPdf"] = outPdf
+            current_app.logger.info("图片转pdf完成")
+    except ValidationError as exc:
+        current_app.logger.warning("后处理参数错误: %s", exc)
+        return response(str(exc))
+    except Exception as exc:
+        current_app.logger.exception("后处理失败: %s", exc)
+        return response("后处理失败")
+
+    return response("转换成功", result, 1)
+
+
+def images_to_pdf(params):
+    checkResult = check_param(
+        params,
+        {
+            "out_path": "图片目录为空",
+            "img_to_pdf": "输出PDF路径为空",
+        },
+    )
     if checkResult:
         return response(checkResult)
 
-    if 'dir' not in params:
-        params['dir'] = os.getcwd()
-
-    dir = params['dir']
     result = {}
     try:
-        images = pyMuPDF_fitz(params['path'], params['out_path'], dir)
-    except ZeroDivisionError:
-        return response('转换失败')
+        base_dir = get_base_dir(params)
+        result["outPdf"] = image_dir_to_pdf(
+            params["out_path"], params["img_to_pdf"], base_dir
+        )
+        return response("转换成功", result, 1)
+    except ValidationError as exc:
+        current_app.logger.warning("图片转pdf参数错误: %s", exc)
+        return response(str(exc))
+    except FileNotFoundError as exc:
+        current_app.logger.warning("图片转pdf文件不存在: %s", exc)
+        return response("文件不存在")
+    except Exception as exc:
+        current_app.logger.exception("图片转pdf失败: %s", exc)
+        return response("转换失败")
 
-    if images:
-        result['images'] = images
 
-    try:
-        if 'water_status' in params:
-            list = os.listdir(dir + params['out_path'])  # 遍历选择的文件夹
-            for i in range(0, len(list)):  # 遍历文件列表
-                filepath = os.path.join(dir + params['out_path'], list[i])  # 记录遍历到的文件名
-                if os.path.isfile(filepath):  # 判断是否为文件
-                    filetype = os.path.splitext(filepath)[1]  # 获取扩展名
-                    add_watermark_to_image(filepath, waterpath, filepath) # 批量添加图片水印
-            current_app.logger.info('批量添加水印完成')
-
-        if 'img_to_pdf' in params:
-            outPdf = imgtopdf(params['out_path'], params['img_to_pdf'], dir)
-            if outPdf:
-                result['outPdf'] = outPdf
-            current_app.logger.info('图片转pdf完成')
-    except ZeroDivisionError:
-        current_app.logger.info('水印处理失败')
-
-    outResponsePath = './result/' + params['path'].replace('/', '_').replace('.', '_') + '.json'
-
-    return response('转换成功', result, 1, outResponsePath)
-
-def imgtopdfs(params):
-    if 'dir' not in params:
-        params['dir'] = os.getcwd()
-
-    result = {}
-    dir = params['dir']
-    result['outPdf'] = imgtopdf(params['out_path'], params['img_to_pdf'], dir)
-    return response('转换成功', result, 1)
-
- #图片转pdf
-def imgtopdf(input_path,output_path, dir):
-
+def image_dir_to_pdf(input_path, output_path, base_dir):
     images = []
-    filenames = os.listdir(dir + input_path)
-    filenames.sort(key=lambda x:int(x.split('_')[0]))
-    for filename in filenames:
-        if filename.endswith('.png') or filename.endswith('.jpg'):
-            images.append(Image.open(os.path.join(dir + input_path,filename)))
+    input_dir = make_full_path(base_dir, input_path)
+    output_file = make_full_path(base_dir, output_path)
+    if not os.path.isdir(input_dir):
+        raise FileNotFoundError(input_dir)
+    ensure_parent_dir(output_file)
 
-        images[0].save(dir + output_path,save_all=True,append_images=images[1:])
+    filenames = [
+        filename
+        for filename in os.listdir(input_dir)
+        if filename.lower().endswith((".png", ".jpg", ".jpeg"))
+    ]
+    filenames.sort(key=image_sort_key)
+    for filename in filenames:
+        image_path = os.path.join(input_dir, filename)
+        with Image.open(image_path) as img:
+            images.append(img.convert("RGB").copy())
+
+    if not images:
+        raise ValueError("图片目录为空或没有支持的图片文件")
+
+    images[0].save(output_file, save_all=True, append_images=images[1:])
     return output_path
 
-#pyMuPDF转图片
-def pyMuPDF_fitz(pdfPath, imagePath, dir):
+
+def render_pdf_to_images(pdf_path, image_path, base_dir):
     images = []
-    pdfDoc = fitz.open(dir + pdfPath)
-    for pg in range(pdfDoc.page_count):
-        page = pdfDoc[pg]
-        rotate = int(0)
-        # 每个尺寸的缩放系数为1.3，这将为我们生成分辨率提高2.6的图像。
-        # 此处若是不做设置，默认图片大小为：792X612, dpi=96
-        zoom_x = 3  # (1.33333333-->1056x816)   (2-->1584x1224)
-        zoom_y = 3
-        mat = fitz.Matrix(zoom_x, zoom_y).prerotate(rotate)
-        pix = page.get_pixmap(matrix=mat, alpha=False)
-        if not os.path.exists(dir + imagePath):  # 判断存放图片的文件夹是否存在
-            os.makedirs(dir + imagePath)  # 若图片文件夹不存在就创建
-        filename = imagePath + '/' + '%s.jpg' % (format(pg+1) + '_' + md5_8bit())
-        pix.save(dir + filename)  # 将图片写入指定的文件夹内
-        images.append(filename)
-    current_app.logger.info('pdf转图片完成')
+    pdf_file = make_full_path(base_dir, pdf_path)
+    image_dir = make_full_path(base_dir, image_path)
+    if not os.path.isfile(pdf_file):
+        raise FileNotFoundError(pdf_file)
+    ensure_dir(image_dir)
+    with fitz.open(pdf_file) as pdf_doc:
+        for pg in range(pdf_doc.page_count):
+            page = pdf_doc[pg]
+            zoom_x = 3
+            zoom_y = 3
+            mat = fitz.Matrix(zoom_x, zoom_y)
+            pix = page.get_pixmap(matrix=mat, alpha=False)
+            output_name = "%s.jpg" % (format(pg + 1) + "_" + md5_8bit())
+            output_path = os.path.join(image_dir, output_name)
+            pix.save(output_path)
+            images.append(join_response_path(image_path, output_name))
+    current_app.logger.info("pdf转图片完成")
     return images
 
-#透明度调整
-def addTransparency(img, factor):
-    img = img.convert('RGBA')
-    img_blender = Image.new('RGBA', img.size, (0, 0, 0, 0))
-    img = Image.blend(img, img_blender, factor)
-    img_temp = img
-    return img_temp
 
-#图片添加水印
-def add_watermark_to_image(image_path, watermark_image_path, output_path, position=(0, 0)):
-    # 打开原始图片
-    base_image = Image.open(image_path)
-
-    # 打开水印图片
-    watermark = Image.open(watermark_image_path)
+def add_transparency(img, factor):
+    img = img.convert("RGBA")
+    img_blender = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    return Image.blend(img, img_blender, factor)
 
 
-    imgwidth, imgheight = base_image.size # 获取原始图片尺寸
-    nimgwidth, nimgheight = watermark.size # 获取水印图片尺寸
-    # 缩放水印图片
-    scale = 1
-    markscale = max(imgwidth / (scale * nimgwidth), imgheight / (scale * nimgheight))
-    newsize = (int(nimgwidth * markscale), int(nimgheight * markscale)) # 计算新的尺寸大小
-    watermark = watermark.resize(newsize) # 重新设置水印图片大小
-    nimgwidth, nimgheight = watermark.size # 获取水印图片缩放后的尺寸
+def add_watermark_to_image(image_path, watermark_image_path, output_path):
+    with Image.open(image_path) as original, Image.open(watermark_image_path) as mark:
+        base_image = original.convert("RGB")
+        watermark = mark.convert("RGBA")
 
-    watermark = addTransparency(watermark, 0.9)
+        watermark = resize_watermark_to_fit(base_image.size, watermark)
+        watermark = prepare_watermark(watermark)
+        position = center_position(base_image.size, watermark.size)
 
-    # 将水印图片复制到原始图片上
-    base_image.paste(watermark, position, mask=watermark)
-
-    # 保存带有水印的图片
-    base_image.save(output_path)
+        base_image.paste(watermark, position, mask=watermark)
+        base_image.save(output_path)
 
 
+def resize_watermark_to_fit(base_size, watermark):
+    base_width, base_height = base_size
+    watermark_width, watermark_height = watermark.size
+    max_width = max(1, int(base_width * WATERMARK_MAX_RATIO))
+    max_height = max(1, int(base_height * WATERMARK_MAX_RATIO))
+    ratio = min(max_width / watermark_width, max_height / watermark_height, 1)
+    new_size = (
+        max(1, int(watermark_width * ratio)),
+        max(1, int(watermark_height * ratio)),
+    )
+    return watermark.resize(new_size)
 
-def pdfasd(str):
-    return os.getcwd()
+
+def center_position(base_size, overlay_size):
+    base_width, base_height = base_size
+    overlay_width, overlay_height = overlay_size
+    return (
+        max(0, (base_width - overlay_width) // 2),
+        max(0, (base_height - overlay_height) // 2),
+    )
+
+
+def prepare_watermark(watermark, opacity=WATERMARK_OPACITY):
+    watermark = watermark.convert("RGBA")
+    pixels = []
+    pixel_data = (
+        watermark.get_flattened_data()
+        if hasattr(watermark, "get_flattened_data")
+        else watermark.getdata()
+    )
+    for red, green, blue, alpha in pixel_data:
+        if (
+            red >= WHITE_BACKGROUND_THRESHOLD
+            and green >= WHITE_BACKGROUND_THRESHOLD
+            and blue >= WHITE_BACKGROUND_THRESHOLD
+        ):
+            pixels.append((red, green, blue, 0))
+        else:
+            pixels.append((red, green, blue, int(alpha * opacity)))
+    watermark.putdata(pixels)
+    return watermark
+
+
+def image_sort_key(filename):
+    match = re.match(r"(\d+)", filename)
+    return (int(match.group(1)) if match else 10**9, filename)
+
+
+def resolve_watermark_path(base_dir):
+    configured_path = current_app.config.get(
+        "WATERMARK_PATH",
+        DEFAULT_WATERMARK_RELATIVE_PATH,
+    )
+    configured = Path(str(configured_path))
+
+    if configured.is_absolute():
+        return str(configured)
+
+    workspace_watermark = make_full_path(base_dir, str(configured))
+    if os.path.exists(workspace_watermark):
+        return workspace_watermark
+
+    project_watermark = os.path.join(PROJECT_ROOT, str(configured))
+    if os.path.exists(project_watermark):
+        return project_watermark
+
+    return DEFAULT_WATERMARK_PATH
+
+
+pdfToImg = pdf_to_images
+imgtopdfs = images_to_pdf
+imgtopdf = image_dir_to_pdf
+pyMuPDF_fitz = render_pdf_to_images
+addTransparency = add_transparency

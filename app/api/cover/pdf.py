@@ -1,19 +1,18 @@
 from app.lib.redprint import Redprint
-from app.lib.Pdflibs import pdfToImg,pdfasd,imgtopdfs
-from flask import Flask, request,jsonify
+from app.lib.Pdflibs import images_to_pdf, pdf_to_images
+from app.lib.Common import get_json_params
+
 api = Redprint('pdf')
+
 
 @api.route('/toimg', methods=['POST'])
 def pdftoimg():
-    params = request.json
-    return pdfToImg(params)
+    params = get_json_params()
+    return pdf_to_images(params)
+
 
 @api.route('/topdf', methods=['POST'])
 def imgtopdf():
-    params = request.json
-    return imgtopdfs(params)
+    params = get_json_params()
+    return images_to_pdf(params)
 
-@api.route('/test1', methods=['POST'])
-def test1():
-    return pdfasd('12323232323')
-    return '111'
