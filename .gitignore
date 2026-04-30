@@ -11,7 +11,6 @@ dist/
 *.egg-info/
 logs/
 result/
-upload/
 *.log
 __pycache__/
 **/__pycache__/
